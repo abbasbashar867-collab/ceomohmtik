@@ -1,0 +1,689 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model & Architecture: MOHIMTAK (مهمتك)
+// ===============================================================
+//
+// 1. users/{userId}
+//    - id: string
+//    - email: string (email format, max 100)
+//    - fullName: string (max 100)
+//    - phone: string (optional, max 30)
+//    - role: string (fixed to 'user')
+//    - status: string ('pending', 'approved', 'rejected', 'suspended', 'banned')
+//    - avatarUrl: string (optional, url, max 2000)
+//    - isVerified: bool (optional, immutable by user)
+//    - referralCode: string (optional, max 30)
+//    - referralCodeUsed: string (optional, max 30)
+//    - completedTasksCount: number (optional, immutable by user)
+//    - underReviewTasksCount: number (optional, immutable by user)
+//    - createdAt, updatedAt, lastLoginAt: string / timestamp
+//
+// 2. companies/{companyId}
+//    - id: string
+//    - email: string (email format, max 100)
+//    - companyName: string (max 150)
+//    - responsiblePerson: string (max 100)
+//    - phone: string (optional, max 30)
+//    - role: string (fixed to 'company')
+//    - status: string ('pending', 'approved', 'rejected', 'suspended')
+//    - address: string (max 300)
+//    - businessDescription: string (max 2000)
+//    - verificationDocuments: list of string urls (max size 10)
+//    - totalCampaignsCreated, totalSpentIQD: numbers
+//    - isVerified: bool (immutable by company)
+//    - createdAt, updatedAt: string / timestamp
+//
+// 3. marketers/{marketerId}
+//    - id: string
+//    - email: string (email format, max 100)
+//    - fullName: string (max 100)
+//    - phone: string (optional, max 30)
+//    - role: string (fixed to 'marketer')
+//    - status: string ('pending', 'approved', etc.)
+//    - referralCode: string (max 30)
+//    - referralLink: string (optional, max 2000)
+//    - totalReferredCount, activeReferredCount: numbers
+//    - earnedCommissionsIQD, pendingCommissionsIQD, paidCommissionsIQD: numbers (immutable by marketer)
+//    - commissionRatePercent: number (immutable by marketer)
+//    - isVerified: bool (immutable by marketer)
+//
+// 4. tasks/{taskId}
+//    - id: string
+//    - companyId: string (immutable)
+//    - companyName: string (max 150)
+//    - campaignId: string (optional, max 100)
+//    - title: string (max 150)
+//    - description: string (max 5000)
+//    - taskType: string (max 50)
+//    - rewardIQD: number (positive)
+//    - totalSeats: number (>= 1)
+//    - availableSeats, completedSeats: numbers
+//    - proofType: string ('screenshot', 'link', 'text', 'document', 'mixed')
+//    - proofInstructions: string (max 3000)
+//    - status: string ('draft', 'pending_approval', 'published', 'active', 'paused', 'completed', 'rejected', 'cancelled', 'expired')
+//    - createdAt, updatedAt: string / timestamp
+//
+// 5. campaigns/{campaignId}
+//    - id: string
+//    - companyId: string (immutable)
+//    - companyName: string (max 150)
+//    - title: string (max 150)
+//    - description: string (max 5000)
+//    - targetObjective: string (max 1000)
+//    - totalBudgetIQD, rewardPerParticipantIQD: numbers (positive)
+//    - targetParticipantsCount: number (>= 1)
+//    - status: string ('draft', 'pending_approval', 'active', 'paused', 'completed', 'rejected', 'cancelled')
+//    - createdAt, updatedAt: string / timestamp
+//
+// 6. submissions/{submissionId}
+//    - id: string
+//    - taskId: string (immutable)
+//    - companyId: string (immutable)
+//    - userId: string (immutable)
+//    - status: string ('under_review', 'approved', 'rejected', 'resubmission_requested')
+//    - proofText: string (max 3000)
+//    - proofImageUrl, proofDocumentUrl, proofLink: strings (optional, max 2000)
+//    - rejectionReason: string (optional, max 1000)
+//    - resubmissionAttemptsLeft: number (optional)
+//    - createdAt, updatedAt: string / timestamp
+//
+// 7. wallets/{walletId}
+//    - accountId: string
+//    - availableBalance, pendingBalance, totalDeposited, totalWithdrawn: numbers
+//    - currency: string ('IQD', 'USD')
+//    - Read: owner or admin; Write: admin only
+//
+// 8. ledger_accounts, ledger_transactions, ledger_entries
+//    - Read/Write: admin only
+//
+// 9. audit_logs/{logId}
+//    - Read: admin only
+//    - Create, Update: admin only
+//    - Delete: strictly false
+//
+// 10. deposits/{depositId} & withdrawals/{withdrawalId}
+//     - Read: account owner or admin
+//     - Create: account owner with status 'pending'
+//     - Update: admin only
+//
+// 11. notifications/{notificationId}
+//     - Read: recipient or admin
+//     - Update: recipient can mark isRead == true
+//
+// 12. support_tickets/{ticketId} & disputes/{disputeId}
+//     - Read: creator, assigned admin, or admin
+//     - Create: authenticated user
+//     - Update: user message/evidence or admin resolution
+//
+// 13. platform_settings/{settingId}
+//     - Read: authenticated users
+//     - Write: admin only
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Core Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Master Admin Authority Verification
+    // Custom claim 'admin == true' OR primary platform owner email
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.admin == true ||
+        request.auth.token.email == 'abbasbashar867@gmail.com'
+      );
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalString(data, field, minLen, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() >= minLen && data[field].size() <= maxLen);
+    }
+
+    function isValidNumber(val, minVal, maxVal) {
+      return (val is int || val is float) && val >= minVal && val <= maxVal;
+    }
+
+    function isValidOptionalNumber(data, field, minVal, maxVal) {
+      return !(field in data) || ((data[field] is int || data[field] is float) && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isValidEmail(email) {
+      return email is string &&
+             email.size() >= 5 &&
+             email.size() <= 100 &&
+             email.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$');
+    }
+
+    function isValidOptionalEmail(data, field) {
+      return !(field in data) || isValidEmail(data[field]);
+    }
+
+    function isValidUrl(url) {
+      return url is string &&
+             url.size() <= 2000 &&
+             (url.matches('^https://.*') || url.matches('^http://.*'));
+    }
+
+    function isValidOptionalUrl(data, field) {
+      return !(field in data) || isValidUrl(data[field]);
+    }
+
+    function isValidList(listVal, maxSize) {
+      return listVal is list && listVal.size() <= maxSize;
+    }
+
+    function isValidOptionalList(data, field, maxSize) {
+      return !(field in data) || isValidList(data[field], maxSize);
+    }
+
+    // Default Deny Root
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // 1. Wallets (Financial Balances)
+    // ===============================================================
+    match /wallets/{walletId} {
+      // Owners may read their own balance; admins can read all
+      allow read: if isOwner(walletId) || isAdmin();
+      // Strictly Admin or Cloud Function server write. No direct client modifications.
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 2. Double-Entry Accounting Ledger
+    // ===============================================================
+    match /ledger_accounts/{accountId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /ledger_transactions/{transactionId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /ledger_entries/{entryId} {
+      allow read: if isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 3. Audit Logs (Append-Only System Trail)
+    // ===============================================================
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      // Created only by admin/system, updates restricted, deletions permanently forbidden
+      allow create, update: if isAdmin();
+      allow delete: if false;
+    }
+
+    // ===============================================================
+    // 4. Users Collection
+    // ===============================================================
+    function isValidUserCreate(data, uid) {
+      return data.role == 'user' &&
+             data.status == 'pending' &&
+             (!('isVerified' in data) || data.isVerified == false) &&
+             !('admin' in data) &&
+             !('isRootAdmin' in data) &&
+             !('adminPermissions' in data) &&
+             !('balance' in data) &&
+             !('availableBalance' in data) &&
+             !('pendingBalance' in data) &&
+             isValidString(data.fullName, 2, 100) &&
+             isValidEmail(data.email) &&
+             isValidOptionalString(data, 'phone', 0, 30) &&
+             isValidOptionalUrl(data, 'avatarUrl') &&
+             isValidOptionalString(data, 'referralCode', 0, 30) &&
+             isValidOptionalString(data, 'referralCodeUsed', 0, 30);
+    }
+
+    function isValidUserSelfUpdate(data) {
+      return areImmutableFieldsUnchanged(['role', 'status', 'isVerified', 'admin', 'isRootAdmin', 'adminPermissions', 'email', 'createdAt']) &&
+             isValidString(data.fullName, 2, 100) &&
+             isValidOptionalString(data, 'phone', 0, 30) &&
+             isValidOptionalUrl(data, 'avatarUrl');
+    }
+
+    match /users/{userId} {
+      allow read: if isOwner(userId) || isAdmin();
+      
+      allow create: if (
+        isOwner(userId) && 
+        isValidUserCreate(request.resource.data, userId)
+      ) || isAdmin();
+
+      allow update: if (
+        isOwner(userId) && 
+        isValidUserSelfUpdate(request.resource.data)
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 5. Companies Collection
+    // ===============================================================
+    function isValidCompanyCreate(data, cid) {
+      return data.role == 'company' &&
+             data.status == 'pending' &&
+             (!('isVerified' in data) || data.isVerified == false) &&
+             !('admin' in data) &&
+             !('isRootAdmin' in data) &&
+             !('totalSpentIQD' in data || data.totalSpentIQD == 0) &&
+             isValidString(data.companyName, 2, 150) &&
+             isValidString(data.responsiblePerson, 2, 100) &&
+             isValidEmail(data.email) &&
+             isValidString(data.address, 3, 300) &&
+             isValidString(data.businessDescription, 5, 2000) &&
+             isValidOptionalString(data, 'commercialRegistrationNumber', 0, 50) &&
+             isValidOptionalString(data, 'taxNumber', 0, 50) &&
+             isValidOptionalString(data, 'phone', 0, 30) &&
+             isValidOptionalUrl(data, 'avatarUrl') &&
+             isValidOptionalList(data, 'verificationDocuments', 10);
+    }
+
+    function isValidCompanySelfUpdate(data) {
+      return areImmutableFieldsUnchanged(['role', 'status', 'isVerified', 'admin', 'isRootAdmin', 'email', 'totalSpentIQD', 'createdAt']) &&
+             isValidString(data.companyName, 2, 150) &&
+             isValidString(data.responsiblePerson, 2, 100) &&
+             isValidString(data.address, 3, 300) &&
+             isValidString(data.businessDescription, 5, 2000) &&
+             isValidOptionalString(data, 'phone', 0, 30) &&
+             isValidOptionalUrl(data, 'avatarUrl') &&
+             isValidOptionalList(data, 'verificationDocuments', 10);
+    }
+
+    match /companies/{companyId} {
+      // Owner or Admin or Authenticated users viewing approved/verified company profiles
+      allow read: if isOwner(companyId) || 
+                     isAdmin() || 
+                     (isAuthenticated() && resource.data.status == 'approved');
+
+      allow create: if (
+        isOwner(companyId) && 
+        isValidCompanyCreate(request.resource.data, companyId)
+      ) || isAdmin();
+
+      allow update: if (
+        isOwner(companyId) && 
+        isValidCompanySelfUpdate(request.resource.data)
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 6. Marketers Collection
+    // ===============================================================
+    function isValidMarketerCreate(data, mid) {
+      return data.role == 'marketer' &&
+             data.status == 'pending' &&
+             (!('isVerified' in data) || data.isVerified == false) &&
+             (!('earnedCommissionsIQD' in data) || data.earnedCommissionsIQD == 0) &&
+             (!('pendingCommissionsIQD' in data) || data.pendingCommissionsIQD == 0) &&
+             (!('paidCommissionsIQD' in data) || data.paidCommissionsIQD == 0) &&
+             isValidString(data.fullName, 2, 100) &&
+             isValidEmail(data.email) &&
+             isValidOptionalString(data, 'phone', 0, 30) &&
+             isValidOptionalUrl(data, 'avatarUrl') &&
+             isValidOptionalString(data, 'referralCode', 0, 30);
+    }
+
+    function isValidMarketerSelfUpdate(data) {
+      return areImmutableFieldsUnchanged([
+               'role', 'status', 'isVerified', 'earnedCommissionsIQD', 
+               'pendingCommissionsIQD', 'paidCommissionsIQD', 'commissionRatePercent', 
+               'email', 'referralCode', 'createdAt'
+             ]) &&
+             isValidString(data.fullName, 2, 100) &&
+             isValidOptionalString(data, 'phone', 0, 30) &&
+             isValidOptionalUrl(data, 'avatarUrl');
+    }
+
+    match /marketers/{marketerId} {
+      allow read: if isOwner(marketerId) || isAdmin();
+
+      allow create: if (
+        isOwner(marketerId) && 
+        isValidMarketerCreate(request.resource.data, marketerId)
+      ) || isAdmin();
+
+      allow update: if (
+        isOwner(marketerId) && 
+        isValidMarketerSelfUpdate(request.resource.data)
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 7. Tasks Collection
+    // ===============================================================
+    function isValidTaskData(data) {
+      return isValidString(data.title, 3, 150) &&
+             isValidString(data.description, 5, 5000) &&
+             isValidString(data.companyId, 3, 100) &&
+             isValidNumber(data.rewardIQD, 0, 10000000) &&
+             isValidNumber(data.totalSeats, 1, 1000000) &&
+             isValidOptionalString(data, 'proofInstructions', 0, 3000) &&
+             isValidOptionalUrl(data, 'coverImageUrl') &&
+             data.status in ['draft', 'pending_approval', 'published', 'active', 'paused', 'completed', 'rejected', 'cancelled', 'expired'];
+    }
+
+    match /tasks/{taskId} {
+      // Authenticated users can view published/active tasks; creator or admin can view all states
+      allow read: if (isAuthenticated() && resource.data.status in ['published', 'active', 'completed', 'expired']) ||
+                     (isAuthenticated() && resource.data.companyId == request.auth.uid) ||
+                     isAdmin();
+
+      // Company can create task in draft or pending_approval state
+      allow create: if (
+        isAuthenticated() &&
+        request.resource.data.companyId == request.auth.uid &&
+        request.resource.data.status in ['draft', 'pending_approval'] &&
+        isValidTaskData(request.resource.data)
+      ) || isAdmin();
+
+      // Company can only modify if task is in 'draft' status; cannot transfer companyId
+      allow update: if (
+        isAuthenticated() &&
+        resource.data.companyId == request.auth.uid &&
+        resource.data.status == 'draft' &&
+        request.resource.data.companyId == resource.data.companyId &&
+        request.resource.data.status in ['draft', 'pending_approval'] &&
+        isValidTaskData(request.resource.data)
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 8. Campaigns Collection
+    // ===============================================================
+    function isValidCampaignData(data) {
+      return isValidString(data.title, 3, 150) &&
+             isValidString(data.description, 5, 5000) &&
+             isValidString(data.companyId, 3, 100) &&
+             isValidNumber(data.totalBudgetIQD, 0, 1000000000) &&
+             isValidNumber(data.rewardPerParticipantIQD, 0, 10000000) &&
+             isValidNumber(data.targetParticipantsCount, 1, 1000000) &&
+             data.status in ['draft', 'pending_approval', 'active', 'paused', 'completed', 'rejected', 'cancelled'];
+    }
+
+    match /campaigns/{campaignId} {
+      allow read: if (isAuthenticated() && resource.data.status in ['active', 'published', 'completed']) ||
+                     (isAuthenticated() && resource.data.companyId == request.auth.uid) ||
+                     isAdmin();
+
+      allow create: if (
+        isAuthenticated() &&
+        request.resource.data.companyId == request.auth.uid &&
+        request.resource.data.status in ['draft', 'pending_approval'] &&
+        isValidCampaignData(request.resource.data)
+      ) || isAdmin();
+
+      allow update: if (
+        isAuthenticated() &&
+        resource.data.companyId == request.auth.uid &&
+        resource.data.status == 'draft' &&
+        request.resource.data.companyId == resource.data.companyId &&
+        request.resource.data.status in ['draft', 'pending_approval'] &&
+        isValidCampaignData(request.resource.data)
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 9. Submissions Collection
+    // ===============================================================
+    function isValidSubmissionCreate(data) {
+      return data.status == 'under_review' &&
+             isValidString(data.taskId, 3, 100) &&
+             isValidString(data.companyId, 3, 100) &&
+             isValidString(data.userId, 3, 100) &&
+             isValidString(data.proofText, 0, 3000) &&
+             isValidOptionalUrl(data, 'proofImageUrl') &&
+             isValidOptionalUrl(data, 'proofDocumentUrl') &&
+             isValidOptionalUrl(data, 'proofLink');
+    }
+
+    match /submissions/{submissionId} {
+      // Read allowed for Submitter, Task Company Owner, or Admin
+      allow read: if (isAuthenticated() && resource.data.userId == request.auth.uid) ||
+                     (isAuthenticated() && resource.data.companyId == request.auth.uid) ||
+                     isAdmin();
+
+      // User creates submission with status 'under_review'
+      allow create: if (
+        isAuthenticated() &&
+        request.resource.data.userId == request.auth.uid &&
+        isValidSubmissionCreate(request.resource.data)
+      ) || isAdmin();
+
+      // Update paths:
+      // 1. Company review (approve / reject / request resubmission)
+      // 2. User resubmission (when previously 'resubmission_requested')
+      // 3. Admin review/adjustment
+      allow update: if (
+        // Company Reviewing
+        isAuthenticated() &&
+        resource.data.companyId == request.auth.uid &&
+        areImmutableFieldsUnchanged(['userId', 'taskId', 'companyId', 'rewardIQD', 'createdAt']) &&
+        request.resource.data.status in ['approved', 'rejected', 'resubmission_requested'] &&
+        isValidOptionalString(request.resource.data, 'rejectionReason', 0, 1000)
+      ) || (
+        // User Resubmitting
+        isAuthenticated() &&
+        resource.data.userId == request.auth.uid &&
+        resource.data.status == 'resubmission_requested' &&
+        request.resource.data.status == 'under_review' &&
+        areImmutableFieldsUnchanged(['userId', 'taskId', 'companyId', 'rewardIQD', 'createdAt']) &&
+        isValidString(request.resource.data.proofText, 0, 3000) &&
+        isValidOptionalUrl(request.resource.data, 'proofImageUrl') &&
+        isValidOptionalUrl(request.resource.data, 'proofDocumentUrl') &&
+        isValidOptionalUrl(request.resource.data, 'proofLink')
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 10. Deposits (User & Company Funds Loading)
+    // ===============================================================
+    function isValidDepositCreate(data) {
+      return data.status == 'pending' &&
+             isValidNumber(data.amount, 100, 100000000) &&
+             data.currency in ['IQD', 'USD'] &&
+             isValidString(data.paymentMethod, 2, 50) &&
+             isValidOptionalString(data, 'senderPhoneOrAccount', 0, 100) &&
+             isValidOptionalString(data, 'transferReferenceNumber', 0, 100) &&
+             isValidOptionalUrl(data, 'proofDocumentUrl');
+    }
+
+    match /deposits/{depositId} {
+      allow read: if (isAuthenticated() && resource.data.accountId == request.auth.uid) || isAdmin();
+      
+      allow create: if (
+        isAuthenticated() &&
+        request.resource.data.accountId == request.auth.uid &&
+        isValidDepositCreate(request.resource.data)
+      ) || isAdmin();
+
+      // Only Admin or Cloud Functions can approve/reject/settle deposits
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 11. Withdrawals (Payout Requests)
+    // ===============================================================
+    function isValidWithdrawalCreate(data) {
+      return data.status == 'pending' &&
+             isValidNumber(data.amount, 100, 100000000) &&
+             data.currency in ['IQD', 'USD'] &&
+             isValidString(data.payoutMethod, 2, 50) &&
+             isValidString(data.recipientAccountNumber, 3, 100) &&
+             isValidString(data.recipientAccountName, 3, 150);
+    }
+
+    match /withdrawals/{withdrawalId} {
+      allow read: if (isAuthenticated() && resource.data.accountId == request.auth.uid) || isAdmin();
+
+      allow create: if (
+        isAuthenticated() &&
+        request.resource.data.accountId == request.auth.uid &&
+        isValidWithdrawalCreate(request.resource.data)
+      ) || isAdmin();
+
+      // Only Admin or backend processors can approve/reject/pay withdrawals
+      allow update: if isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 12. Notifications
+    // ===============================================================
+    match /notifications/{notificationId} {
+      allow read: if (isAuthenticated() && resource.data.recipientId == request.auth.uid) || isAdmin();
+
+      // Only Admin or Server Functions can emit notifications
+      allow create: if isAdmin();
+
+      // Recipient can only mark notification as read
+      allow update: if (
+        isAuthenticated() &&
+        resource.data.recipientId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead']) &&
+        request.resource.data.isRead is bool
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 13. Support Tickets
+    // ===============================================================
+    function isValidTicketCreate(data) {
+      return data.status in ['open'] &&
+             data.priority in ['low', 'medium', 'high', 'urgent'] &&
+             isValidString(data.subject, 3, 200) &&
+             isValidString(data.category, 2, 50) &&
+             isValidOptionalList(data, 'messages', 100);
+    }
+
+    match /support_tickets/{ticketId} {
+      allow read: if (isAuthenticated() && resource.data.creatorId == request.auth.uid) ||
+                     (isAuthenticated() && resource.data.assignedAdminId == request.auth.uid) ||
+                     isAdmin();
+
+      allow create: if (
+        isAuthenticated() &&
+        request.resource.data.creatorId == request.auth.uid &&
+        isValidTicketCreate(request.resource.data)
+      ) || isAdmin();
+
+      allow update: if (
+        // Ticket creator can append messages and update timestamp
+        isAuthenticated() &&
+        resource.data.creatorId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['messages', 'updatedAt']) &&
+        isValidOptionalList(request.resource.data, 'messages', 200)
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 14. Disputes
+    // ===============================================================
+    function isValidDisputeCreate(data) {
+      return data.status == 'open' &&
+             isValidString(data.submissionId, 3, 100) &&
+             isValidString(data.taskId, 3, 100) &&
+             isValidString(data.companyId, 3, 100) &&
+             isValidString(data.userId, 3, 100) &&
+             isValidString(data.reason, 3, 500) &&
+             isValidString(data.evidenceText, 3, 3000) &&
+             isValidOptionalUrl(data, 'evidenceAttachmentUrl');
+    }
+
+    match /disputes/{disputeId} {
+      allow read: if (isAuthenticated() && resource.data.userId == request.auth.uid) ||
+                     (isAuthenticated() && resource.data.companyId == request.auth.uid) ||
+                     isAdmin();
+
+      allow create: if (
+        isAuthenticated() &&
+        request.resource.data.userId == request.auth.uid &&
+        isValidDisputeCreate(request.resource.data)
+      ) || isAdmin();
+
+      // Company can submit response, Admin can adjudicate and resolve
+      allow update: if (
+        isAuthenticated() &&
+        resource.data.companyId == request.auth.uid &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['companyResponse', 'updatedAt']) &&
+        isValidString(request.resource.data.companyResponse, 2, 3000)
+      ) || isAdmin();
+
+      allow delete: if isAdmin();
+    }
+
+    // ===============================================================
+    // 15. Referrals & Commissions
+    // ===============================================================
+    match /referrals/{referralId} {
+      allow read: if (isAuthenticated() && resource.data.marketerId == request.auth.uid) || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    match /commission_transactions/{transactionId} {
+      allow read: if (isAuthenticated() && resource.data.marketerId == request.auth.uid) || isAdmin();
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 16. Platform Settings & Configurations
+    // ===============================================================
+    match /platform_settings/{settingId} {
+      // Authenticated users need settings (e.g., fee rates, exchange rates, maintenance status)
+      allow read: if isAuthenticated();
+      // Only Master Admin can modify platform financial rules or configs
+      allow write: if isAdmin();
+    }
+
+    // ===============================================================
+    // 17. Shared Real-Time Platform State Sync
+    // ===============================================================
+    match /platform_state/{docId} {
+      allow read, write: if true;
+    }
+  }
+}

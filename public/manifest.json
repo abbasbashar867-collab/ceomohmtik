@@ -1,0 +1,11 @@
+{
+  "name": "MOHIMTAK | مهمتك",
+  "short_name": "MOHIMTAK",
+  "description": "المنصة العراقية الأولى لربط الأعمال والمهام والحملات والمحافظ المالية",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f172a",
+  "theme_color": "#059669",
+  "lang": "ar",
+  "dir": "rtl"
+}
